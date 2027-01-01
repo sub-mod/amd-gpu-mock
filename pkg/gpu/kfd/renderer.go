@@ -65,7 +65,14 @@ func (r *Renderer) SwitchProfile(profile *Profile) error {
 // UpdateGPUSysfs writes runtime state changes for a single GPU back to the
 // staged sysfs tree, so the device plugin and other consumers see the change.
 func (r *Renderer) UpdateGPUSysfs(gpu *GPUState) error {
-	if err := r.WriteSMIState(gpu); err != nil {
+	return r.publishGPU(gpu, true)
+}
+
+func (r *Renderer) publishGPU(gpu *GPUState, bindingChanged bool) error {
+	if gpu.Virtual {
+		return nil
+	}
+	if err := r.WriteSample(gpu); err != nil {
 		return err
 	}
 	nodeIdx := gpu.Index + 1 // KFD node 0 is CPU
@@ -90,15 +97,11 @@ func (r *Renderer) UpdateGPUSysfs(gpu *GPUState) error {
 		return err
 	}
 
-	// Update DRM device power/thermal hwmon files for monitoring consumers.
-	hwmonDir := filepath.Join(r.rootDir, fmt.Sprintf("sys/class/drm/card%d/device/hwmon/hwmon0", gpu.Index))
-	if err := writeFile(filepath.Join(hwmonDir, "temp1_input"),
-		fmt.Sprintf("%d\n", gpu.TemperatureC*1000)); err != nil {
+	if err := r.writeFaults(gpu, nodeDir); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(hwmonDir, "power1_average"),
-		fmt.Sprintf("%d\n", gpu.PowerW*1000000)); err != nil {
-		return err
+	if !bindingChanged {
+		return nil
 	}
 
 	// Mark GPU as crashed by removing it from the driver binding if crashed.

@@ -1,5 +1,7 @@
 # Dashboard failure injection
 
+For the development dashboard and API, see [GPU faults and workload sessions](../../docs/guides/faults-and-sessions.md).
+
 The captured fault/telemetry evidence below is for the SPX whole-GPU setup.
 Physical fault propagation across sibling partitions is outside the
 [same-GPU allocation proof](../partition-allocation/README.md).

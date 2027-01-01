@@ -17,7 +17,9 @@ def run(*args):
     return subprocess.check_output(list(args), text=True)
 
 def api(path):
-    with urllib.request.urlopen('http://127.0.0.1:' + PORT + path, timeout=10) as f:
+    method = 'POST' if path.startswith(('/api/actions/', '/api/profiles/switch')) else 'GET'
+    request = urllib.request.Request('http://127.0.0.1:' + PORT + path, method=method)
+    with urllib.request.urlopen(request, timeout=10) as f:
         return json.load(f)
 
 def wait_ready():

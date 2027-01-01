@@ -20,6 +20,7 @@ behavior, validation and limits.
 | [Same-GPU partition allocation](guides/partition-allocation.md) | Fixed MI300X DPX/NPS2, two containers sharing a physical parent, each layer's responsibilities |
 | [Device plugin](guides/device-plugin.md) | Alternative whole-GPU allocator setup |
 | [Telemetry](guides/telemetry.md) | Mock AMD SMI, real exporter, Prometheus and Grafana |
+| [GPU faults and workload sessions](guides/faults-and-sessions.md) | Timers, link failures, session accounting and pod cleanup in the development build |
 | [AMD GPU Operator](guides/gpu-operator.md) | Tested Operator components and remaining integration work |
 | [GPU/network worker](guides/gpu-network.md) | Prepared ERNIC VM worker, real operator NIC discovery and DRA GPU allocation |
 | [Prepared worker artifact](../artifacts/ernic-worker/README.md) | Image contents, pinned inputs, rebuilding and validation |

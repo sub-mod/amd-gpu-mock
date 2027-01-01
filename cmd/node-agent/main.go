@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -16,6 +17,7 @@ import (
 )
 
 func main() {
+	podNamespace := flag.String("session-pod-namespace", "", "verify sessions against pods in this namespace")
 	configPath := flag.String("config", "/etc/amd-gpu-mock/config.yaml", "path to GPU profile config")
 	profilesDir := flag.String("profiles", "/etc/amd-gpu-mock/profiles", "directory containing all GPU profile YAML files")
 	rootDir := flag.String("root", "/var/lib/amd-gpu-mock", "root directory for staged surfaces")
@@ -165,15 +167,26 @@ func main() {
 		}
 		log.Printf("loaded %d profiles from %s", len(state.ProfileCatalog), *profilesDir)
 	}
+	if node := os.Getenv("NODE_NAME"); node != "" {
+		state.Sys.NodeName = node
+	}
+	api := kfd.NewAPIServer(state, renderer)
+	if *podNamespace != "" {
+		if err := api.EnablePodTracking(*podNamespace, os.Getenv("NODE_NAME")); err != nil {
+			log.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go api.TrackPods(ctx)
+	}
 	sim := kfd.NewDynamicSimulator(state, func(gpu *kfd.GPUState) {
-		if err := renderer.WriteSMIState(gpu); err != nil {
-			log.Printf("warning: AMD SMI state sync: %v", err)
+		if err := renderer.WriteSample(gpu); err != nil {
+			log.Printf("warning: telemetry sync: %v", err)
 		}
 	})
 	sim.Start(1000)
 	defer sim.Stop()
 
-	api := kfd.NewAPIServer(state, renderer)
 	go func() {
 		if err := api.Start(*apiAddr); err != nil {
 			log.Printf("API server error: %v", err)

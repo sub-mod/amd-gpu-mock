@@ -105,6 +105,11 @@ The integration test invokes the same dashboard action, waits for the ECC count 
 
 ## Other dashboard actions
 
+The development build adds [GPU faults and workload sessions](faults-and-sessions.md).
+Its Faults & sessions panel shows simultaneous faults, expiry times and pod labels.
+In this build Recover clears faults and manual load while named sessions continue.
+The table below describes the published quick start.
+
 The six per-GPU buttons use the same state bridge:
 
 | Action | Observable exporter values |

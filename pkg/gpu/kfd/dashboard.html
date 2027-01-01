@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMD GPU Mock Dashboard</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d;
+    --text: #e6edf3; --dim: #8b949e; --accent: #ed1c24;
+    --green: #3fb950; --yellow: #d29922; --red: #f85149; --blue: #58a6ff;
+    --tray-a: #1a2332; --tray-b: #1a1a2e;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+         background: var(--bg); color: var(--text); padding: 20px; }
+  .header { display: flex; align-items: center; gap: 16px; margin-bottom: 16px;
+            border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+  .header h1 { font-size: 22px; font-weight: 600; }
+  .header .badge { background: var(--accent); color: #fff; padding: 3px 10px;
+                   border-radius: 12px; font-size: 12px; font-weight: 600; }
+  .sys-info { display: flex; gap: 24px; color: var(--dim); font-size: 13px; margin-left: auto; }
+  .toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 20px;
+             padding: 12px 16px; background: var(--card); border: 1px solid var(--border);
+             border-radius: 8px; flex-wrap: wrap; }
+  .toolbar label { font-size: 12px; color: var(--dim); text-transform: uppercase;
+                   letter-spacing: 0.5px; }
+  .toolbar select { background: var(--bg); color: var(--text); border: 1px solid var(--border);
+                    border-radius: 4px; padding: 6px 10px; font-size: 13px; cursor: pointer; }
+  .toolbar select:hover { border-color: var(--accent); }
+  .toolbar .sep { width: 1px; height: 24px; background: var(--border); }
+  .tray { margin-bottom: 24px; }
+  .tray-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px;
+                 padding: 8px 12px; border-radius: 6px; }
+  .tray-header.tray-a { background: var(--tray-a); border-left: 3px solid var(--blue); }
+  .tray-header.tray-b { background: var(--tray-b); border-left: 3px solid #a371f7; }
+  .tray-label { font-size: 13px; font-weight: 600; }
+  .tray-detail { font-size: 12px; color: var(--dim); }
+  .tray-select { background: var(--bg); color: var(--text); border: 1px solid var(--border);
+                 border-radius: 4px; padding: 4px 8px; font-size: 12px; cursor: pointer;
+                 margin-left: auto; }
+  .tray-select:hover { border-color: var(--accent); }
+  .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+  .gpu-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+              padding: 14px; transition: border-color 0.2s; }
+  .gpu-card:hover { border-color: var(--accent); }
+  .gpu-card.crashed { border-color: var(--red); background: #1a0a0a; }
+  .gpu-card.overheating { border-color: var(--yellow); }
+  .gpu-card.ecc_error { border-color: var(--yellow); }
+  .gpu-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .gpu-name { font-weight: 600; font-size: 14px; }
+  .gpu-index { color: var(--dim); font-size: 12px; }
+  .status { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; text-transform: uppercase; }
+  .status.healthy { background: #0d2818; color: var(--green); }
+  .status.crashed { background: #2d0a0a; color: var(--red); }
+  .status.overheating { background: #2d1f0a; color: var(--yellow); }
+  .status.ecc_error { background: #2d1f0a; color: var(--yellow); }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+  .metric { background: var(--bg); border-radius: 6px; padding: 6px 8px; }
+  .metric-label { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.5px; }
+  .metric-value { font-size: 16px; font-weight: 600; margin-top: 1px; }
+  .metric-value.warn { color: var(--yellow); }
+  .metric-value.crit { color: var(--red); }
+  .bar { height: 4px; background: var(--border); border-radius: 2px; margin-top: 3px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 2px; transition: width 0.5s; }
+  .bar-fill.low { background: var(--green); }
+  .bar-fill.mid { background: var(--yellow); }
+  .bar-fill.high { background: var(--red); }
+  .gpu-footer { display: flex; gap: 5px; flex-wrap: wrap; }
+  .btn { padding: 3px 8px; border-radius: 4px; border: 1px solid var(--border);
+         background: var(--card); color: var(--dim); font-size: 11px; cursor: pointer;
+         transition: all 0.15s; }
+  .btn:hover { border-color: var(--accent); color: var(--text); background: #1a1a2e; }
+  .btn.active-danger { border-color: var(--red); background: var(--red); color: #fff; }
+  .btn.active-warn { border-color: var(--yellow); background: var(--yellow); color: #000; }
+  .btn.active-ok { border-color: var(--green); background: var(--green); color: #000; }
+  .info-row { display: flex; gap: 10px; font-size: 11px; color: var(--dim); margin-bottom: 6px; }
+  .note { font-size: 11px; color: var(--dim); margin-top: 16px; padding: 10px 12px;
+          background: var(--card); border: 1px solid var(--border); border-radius: 6px; }
+  .status.degraded { color: var(--yellow); background: #352604; }
+  .btn.manage { color: var(--blue); padding: 6px 10px; width: 100%; margin-top: 10px; }
+  #panel { color-scheme: dark; color: var(--text); background: var(--card); border: 1px solid var(--border);
+           border-radius: 12px; margin: auto; padding: 20px; width: min(540px, 96vw); max-height: 92vh; font-size: 13px; }
+  #panel::backdrop { background: #010409ba; }
+  .panel-heading, .entry { display: flex; gap: 12px; justify-content: space-between; align-items: center; }
+  #panel h2 { font-size: 18px; }
+  #panel h3 { font-size: 14px; margin: 18px 0 6px; }
+  #panel p, #summary, .empty { color: var(--dim); margin: 6px 0; line-height: 1.5; }
+  #panel form, #panel fieldset:not([hidden]), .fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+  #panel form { padding: 12px; background: var(--bg); border-radius: 8px; margin-top: 10px; }
+  #panel fieldset, #panel details, #panel [type=submit] { grid-column: 1/-1; border: none; min-width: 0; }
+  #panel label { color: var(--dim); font-size: 12px; }
+  #panel input, #panel select, #panel button { border: 1px solid var(--border); border-radius: 5px; padding: 7px; }
+  #panel input, #panel select { width: 100%; margin-top: 4px; background: var(--card); color: var(--text); }
+  #panel summary, #panel button { cursor: pointer; }
+  #panel button[type=submit] { font-weight: 600; background: #193d63; color: #d3eaff; border-color: #275887; }
+  #panel button:hover { border-color: var(--blue); }
+  #panel button:disabled { opacity: .5; cursor: default; }
+  .entry { border-bottom: 1px solid var(--border); padding: 7px 0; overflow-wrap: anywhere; }
+  .entry small { color: var(--dim); display: block; margin-top: 4px; }
+  [role=alert] { background: #341514; color: #ffa49c; padding: 10px; margin: 8px 0; border-radius: 6px; }
+  #panel-error { position: sticky; top: 0; }
+  @media(max-width: 540px) {
+    body { padding: 10px; } .gpu-grid { grid-template-columns: 1fr; }
+    .header, .tray-header { flex-wrap: wrap; } .sys-info { margin-left: 0; }
+    #panel { padding: 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>AMD GPU Mock Dashboard</h1>
+  <span class="badge">SIMULATED</span>
+  <div class="sys-info">
+    <span id="sys-driver"></span>
+    <span id="sys-rocm"></span>
+  </div>
+</div>
+<div class="toolbar">
+  <label>Whole Fleet</label>
+  <select id="fleet-select" onchange="switchFleetProfile(this.value)">
+    <option value="">Loading...</option>
+  </select>
+  <div class="sep"></div>
+  <span id="layout-info" style="font-size:12px;color:var(--dim)"></span>
+</div>
+<div id="notice" role="alert" hidden></div>
+<dialog id="panel" aria-labelledby="panel-title">
+  <div class="panel-heading">
+    <h2 id="panel-title">GPU controls</h2>
+    <button class="btn" onclick="panel.close()">Close</button>
+  </div>
+  <div id="summary"></div>
+  <div id="panel-error" role="alert" hidden></div>
+  <h3>Active faults</h3>
+  <div id="effects"></div>
+  <form id="fault-form">
+    <label>Fault
+      <select name="kind">
+        <option value="throttling">Throttling</option>
+        <option value="memory">Memory pages</option>
+        <option value="interconnect">xGMI link down</option>
+        <option value="overheat">Overheat</option>
+        <option value="ecc-error">ECC error</option>
+        <option value="crash">Crash</option>
+      </select>
+    </label>
+    <label>Seconds · 0 keeps active<input name="duration" type="number" min="0" max="604800" required value="60"></label>
+    <fieldset data-kind="throttling">
+      <label>Reason<select name="reason"><option value="power">Power</option><option value="thermal">Thermal</option></select></label>
+      <label>Power and clock limit (%)<input name="limit" type="number" min="1" max="99" value="60" required></label>
+    </fieldset>
+    <fieldset data-kind="memory">
+      <label>Retired pages<input name="retired" type="number" min="0" max="4096" value="10" required></label>
+      <label>Pending pages<input name="pending" type="number" min="0" max="4096" value="2" required></label>
+    </fieldset>
+    <fieldset data-kind="interconnect">
+      <label>Peer GPU<select name="peer" required></select></label>
+    </fieldset>
+    <button type="submit">Apply fault</button>
+  </form>
+  <h3>Workload sessions</h3>
+  <div id="sessions"></div>
+  <form id="session-form">
+    <label>Session name<input name="session" required maxlength="63" placeholder="training-job"></label>
+    <label>Seconds · 0 keeps active<input name="duration" type="number" min="0" max="604800" required value="0"></label>
+    <label>Compute (%)<input name="compute" type="number" min="0" max="100" required value="40"></label>
+    <label>Memory (MiB)<input name="memory" type="number" min="0" required value="8192"></label>
+    <details>
+      <summary>Kubernetes pod (optional)</summary>
+      <p id="pod-mode"></p>
+      <div class="fields">
+        <label>Namespace<input name="namespace" placeholder="training"></label>
+        <label>Pod<input name="pod" placeholder="worker-0"></label>
+        <label>Container (optional)<input name="container"></label>
+      </div>
+    </details>
+    <button type="submit">Start session</button>
+  </form>
+</dialog>
+<div id="rack"></div>
+<div class="note">
+  GPUs are grouped by <strong>server tray</strong>. All GPUs in a tray are always the
+  same model — you cannot mix GPU types within a single server. Change the tray's model with
+  the dropdown in each tray header. This reflects how real AMD Instinct servers are built.
+</div>
+
+<script>
+const API = window.location.origin;
+let profiles = [];
+let trays = [];
+
+const byId = id => document.getElementById(id);
+const panel = byId('panel'), faultForm = byId('fault-form'), sessionForm = byId('session-form');
+let fleet = [], system = {}, selected, sequence = 0, lastPainted = 0;
+
+function effects(g) {
+  const f = g.faults;
+  const rows = [];
+  if (f.crash) rows.push(['Crash', f.crash, 'crash']);
+  if (f.overheat) rows.push(['Overheat · ' + f.overheat.value + '°C', f.overheat, 'overheat']);
+  if (f.ecc) rows.push(['ECC errors · ' + f.ecc.value, f.ecc, 'ecc-error']);
+  if (f.throttling) rows.push(['Throttling · ' + f.throttling.reason + ' · ' + f.throttling.limitPercent + '%', f.throttling, 'throttling']);
+  if (f.memory) rows.push(['Pages · ' + f.memory.retiredPages + ' retired · ' + f.memory.pendingPages + ' pending', f.memory, 'memory']);
+  for (const [peer,link] of Object.entries(f.interconnect || {})) {
+    rows.push(['xGMI down ↔ GPU ' + peer, link, 'interconnect?peerGPU=' + peer]);
+  }
+  return rows;
+}
+
+function configureFault() {
+  const kind = faultForm.elements.kind.value;
+  for (const group of faultForm.querySelectorAll('fieldset')) {
+    group.hidden = group.disabled = group.dataset.kind !== kind;
+  }
+}
+faultForm.elements.kind.onchange = configureFault;
+
+function manage(index) {
+  selected = fleet[index];
+  faultForm.reset();
+  sessionForm.reset();
+  byId('panel-error').hidden = true;
+  const peers = fleet.filter(g => g.xgmi && selected.xgmi && g.pci_bdf !== selected.pci_bdf);
+  faultForm.elements.peer.replaceChildren(...peers.map(g => new Option('GPU ' + g.index, g.index)));
+  faultForm.querySelector('option[value=interconnect]').disabled = !peers.length;
+  configureFault();
+  byId('pod-mode').textContent = system.pod_namespace
+    ? 'Checks pods in ' + system.pod_namespace + ' on ' + system.node_name + '. Sessions end with their pod.'
+    : 'Labels only. Enable sessions.podNamespace in Helm for pod verification and cleanup.';
+  byId('panel-title').textContent = 'GPU ' + index + ' · ' + selected.partition + (selected.virtual ? ' · Display only' : '');
+  panel.showModal();
+  panel.scrollTop = 0;
+  drawPanel();
+}
+
+function renderEntries(id, rows, buttonLabel) {
+  const list = byId(id);
+  // Refresh text in place so polling keeps keyboard focus on the same action.
+  const previous = new Map(Array.from(list.children, el => [el.dataset.key,el]));
+  if (!rows.length) {
+    list.innerHTML = '<div class="empty">None active</div>';
+    return;
+  }
+  for (const [key,title,item,remove] of rows) {
+    let row = previous.get(key);
+    previous.delete(key);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'entry';
+      row.dataset.key = key;
+      row.innerHTML = '<div><span></span><small></small></div><button class="btn"></button>';
+      list.append(row);
+    }
+    row.querySelector('span').textContent = title;
+    row.querySelector('small').textContent = item.expiresAt
+      ? Math.max(0, Math.ceil((Date.parse(item.expiresAt) - Date.now()) / 1000)) + ' s remaining' : 'No timer';
+    const button = row.querySelector('button');
+    button.textContent = buttonLabel;
+    button.setAttribute('aria-label', buttonLabel + ' ' + title);
+    button.onclick = remove;
+  }
+  previous.forEach(row => row.remove());
+}
+
+function drawPanel() {
+  if (!panel.open) return;
+  const g = fleet[selected.index];
+  if (!g || g.uuid !== selected.uuid || g.profile_slug !== selected.profile_slug) {panel.close(); return;}
+  const sessions = Object.values(g.sessions || {});
+  const reserved = sessions.reduce((n,s) => n + s.computePercent,0);
+  byId('summary').textContent = g.status + ' · ' + g.clock_gfx_mhz + ' MHz · ' + g.power_w + ' W · '
+    + (100-reserved) + '% compute unreserved · ' + (g.memory_total_mb-g.memory_used_mb) + ' MiB free';
+  renderEntries('effects', effects(g).map(([title,item,key]) => [
+    key,title,item,() => mutate('/api/gpus/'+g.index+'/faults/'+key,'DELETE')
+  ]), 'Clear');
+  renderEntries('sessions', sessions.map(s => {
+    const owner = s.pod ? ' · ' + [s.namespace,s.pod,s.container].filter(Boolean).join('/') + (s.verified ? ' (verified)' : ' (label)') : '';
+    return [s.name, s.name + ' · ' + s.computePercent + '% · ' + s.memoryMiB + ' MiB' + owner, s,
+      () => mutate('/api/gpus/'+g.index+'/sessions/'+encodeURIComponent(s.name),'DELETE')];
+  }), 'Stop');
+}
+
+function reportError(message) {
+  const el = byId(panel.open ? 'panel-error' : 'notice');
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+async function mutate(path,method='POST',body) {
+  reportError('');
+  const options = {method};
+  if (body) {
+    options.headers = {'Content-Type':'application/json'};
+    options.body = JSON.stringify(body);
+  }
+  try {
+    const res = await fetch(API+path,options);
+    if (!res.ok) throw Error(await res.text());
+    await refresh();
+    return true;
+  } catch (err) {reportError(err.message); return false;}
+}
+
+faultForm.onsubmit = async event => {
+  event.preventDefault();
+  const form = faultForm.elements, kind = form.kind.value, durationSeconds = +form.duration.value;
+  const path = '/api/gpus/'+selected.index+'/faults/'+kind;
+  const body = {durationSeconds};
+  if (kind==='throttling') Object.assign(body,{reason:form.reason.value,limitPercent:+form.limit.value});
+  else if (kind==='memory') Object.assign(body,{retiredPages:+form.retired.value,pendingPages:+form.pending.value});
+  else if (kind==='interconnect') Object.assign(body,{state:'down',peerGPU:+form.peer.value});
+  await mutate(path,'PUT',body);
+};
+sessionForm.onsubmit = async event => {
+  event.preventDefault();
+  const form = sessionForm.elements;
+  const ok = await mutate('/api/gpus/'+selected.index+'/sessions','POST',{
+    name:form.session.value,computePercent:+form.compute.value,memoryMiB:+form.memory.value,
+    durationSeconds:+form.duration.value,namespace:form.namespace.value,pod:form.pod.value,container:form.container.value
+  });
+  if (ok) sessionForm.reset();
+};
+
+function barClass(pct) { return pct < 50 ? 'low' : pct < 80 ? 'mid' : 'high'; }
+function tempClass(c) { return c < 80 ? '' : c < 100 ? 'warn' : 'crit'; }
+
+function profileOptions(currentSlug) {
+  return profiles.map(p =>
+    '<option value="' + p.slug + '"' + (p.slug === currentSlug ? ' selected' : '') + '>'
+    + p.name + ' (' + p.memory_gb + ' GB, ' + p.tdp_w + 'W)</option>'
+  ).join('');
+}
+
+function renderGPU(gpu) {
+  const memPct = gpu.memory_total_mb > 0 ? Math.round(gpu.memory_used_mb / gpu.memory_total_mb * 100) : 0;
+  const memGB = (gpu.memory_used_mb / 1024).toFixed(1);
+  const totalGB = (gpu.memory_total_mb / 1024).toFixed(0);
+  return `
+    <div class="gpu-card ${gpu.status}">
+      <div class="gpu-header">
+        <div>
+          <div class="gpu-name">${gpu.name}</div>
+          <div class="gpu-index">GPU ${gpu.index} &middot; ${gpu.pci_bdf} &middot; NUMA ${gpu.numa_node}</div>
+        </div>
+        <span class="status ${gpu.status}">${gpu.status}</span>
+      </div>
+      <div class="info-row">
+        <span>${gpu.architecture.toUpperCase()}</span>
+        <span>${gpu.partition || 'N/A'}</span>
+        <span>ECC: ${gpu.ecc_errors}</span>
+      </div>
+      <div class="metrics">
+        <div class="metric">
+          <div class="metric-label">Temp</div>
+          <div class="metric-value ${tempClass(gpu.temperature_c)}">${gpu.temperature_c}&deg;C</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Power</div>
+          <div class="metric-value">${gpu.power_w}W / ${gpu.power_cap_w}W</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Utilization</div>
+          <div class="metric-value">${gpu.utilization_pct}%</div>
+          <div class="bar"><div class="bar-fill ${barClass(gpu.utilization_pct)}" style="width:${gpu.utilization_pct}%"></div></div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Memory</div>
+          <div class="metric-value">${memGB} / ${totalGB} GB</div>
+          <div class="bar"><div class="bar-fill ${barClass(memPct)}" style="width:${memPct}%"></div></div>
+        </div>
+      </div>
+      <div class="gpu-footer">
+        <button class="btn ${gpu.status==='crashed'?'active-danger':''}" onclick="action('crash',${gpu.index})">Crash</button>
+        <button class="btn ${gpu.faults.overheat?'active-warn':''}" onclick="action('overheat',${gpu.index})">Overheat</button>
+        <button class="btn ${gpu.faults.ecc?'active-warn':''}" onclick="action('ecc-error',${gpu.index})">ECC Error</button>
+        <button class="btn ${gpu.busy?'active-warn':''}" onclick="action('busy',${gpu.index})">Busy</button>
+        <button class="btn ${gpu.status==='healthy'&&gpu.utilization_pct===0?'active-ok':''}" onclick="action('idle',${gpu.index})">Idle</button>
+        <button class="btn ${gpu.status==='healthy'?'active-ok':''}" onclick="action('recover',${gpu.index})">Recover</button>
+      </div>
+      <button class="btn manage" onclick="manage(${gpu.index})">Faults (${effects(gpu).length}) &amp; sessions (${Object.keys(gpu.sessions || {}).length})</button>
+    </div>
+  `;
+}
+
+function renderTray(trayIdx, trayGPUs, traySlug) {
+  const trayClass = trayIdx === 0 ? 'tray-a' : 'tray-b';
+  const trayLabel = 'Server Tray ' + String.fromCharCode(65 + trayIdx);
+  const gpuRange = trayGPUs[0].index + '-' + trayGPUs[trayGPUs.length - 1].index;
+  return `
+    <div class="tray">
+      <div class="tray-header ${trayClass}">
+        <span class="tray-label">${trayLabel}</span>
+        <span class="tray-detail">GPUs ${gpuRange} &middot; ${trayGPUs.length}x ${trayGPUs[0].name}</span>
+        <select class="tray-select" onchange="switchTray(${trayGPUs[0].index}, this.value)"
+                title="Change all GPUs in this tray">
+          ${profileOptions(traySlug)}
+        </select>
+      </div>
+      <div class="gpu-grid">
+        ${trayGPUs.map(renderGPU).join('')}
+      </div>
+    </div>
+  `;
+}
+
+async function loadProfiles() {
+  try {
+    const res = await fetch(API + '/api/profiles');
+    profiles = await res.json();
+    if (!profiles || profiles.length === 0) profiles = [];
+  } catch (e) { profiles = []; }
+}
+
+async function refresh() {
+  try {
+    const request = ++sequence;
+    const gpuRes = await fetch(API + '/api/gpus');
+    if (!gpuRes.ok) throw Error('Cannot load fleet');
+    const data = await gpuRes.json();
+    if (request < lastPainted) return;
+    lastPainted = request;
+    fleet = data.gpus;
+    system = data.system;
+    trays = data.trays;
+    drawPanel();
+
+    document.getElementById('sys-driver').textContent = 'amdgpu ' + data.system.amdgpu_version;
+    document.getElementById('sys-rocm').textContent = 'ROCm ' + data.system.rocm_version;
+
+    // Update fleet selector
+    const fleetSel = document.getElementById('fleet-select');
+    const allSameSlug = trays.length > 0 && trays.every(t => t.profile_slug === trays[0].profile_slug);
+    fleetSel.innerHTML = '<option value="">' + (allSameSlug ? '' : '(mixed fleet) ') + 'Select profile...</option>' + profileOptions(allSameSlug ? trays[0].profile_slug : '');
+    if (allSameSlug && trays.length > 0) fleetSel.value = trays[0].profile_slug;
+
+    // Layout info
+    const gpuName = data.gpus.length > 0 ? data.gpus[0].name : '';
+    const isOAM = gpuName.includes('MI300X') || gpuName.includes('MI325X') || gpuName.includes('MI350X') || gpuName.includes('MI355X');
+    const layoutEl = document.getElementById('layout-info');
+    if (isOAM) {
+      layoutEl.textContent = trays.length + ' OAM server (' + data.gpus.length + ' GPUs — UBB baseboard, cannot split)';
+    } else if (gpuName.includes('MI300A')) {
+      layoutEl.textContent = trays.length + ' APU server (' + data.gpus.length + ' GPUs)';
+    } else {
+      layoutEl.textContent = trays.length + ' server(s) (' + data.gpus.length + ' GPUs — PCIe, ' + (trays.length > 1 ? 'multi-server' : 'single server') + ')';
+    }
+
+    // Render trays
+    let html = '';
+    for (const tray of trays) {
+      const trayGPUs = data.gpus.filter(g => g.index >= tray.start_gpu && g.index <= tray.end_gpu);
+      html += renderTray(tray.index, trayGPUs, tray.profile_slug);
+    }
+    document.getElementById('rack').innerHTML = html;
+  } catch (e) { reportError('Dashboard refresh failed. ' + e.message); }
+}
+
+function action(name, gpu) {
+  return mutate('/api/actions/' + name + '?gpu=' + gpu);
+}
+
+function switchFleetProfile(slug) {
+  if (slug) return mutate('/api/profiles/switch?profile=' + encodeURIComponent(slug));
+}
+
+function switchTray(gpuIndex, slug) {
+  return mutate('/api/profiles/switch-tray?gpu=' + gpuIndex + '&profile=' + encodeURIComponent(slug));
+}
+
+(async () => {
+  await loadProfiles();
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>

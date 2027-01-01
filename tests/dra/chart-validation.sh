@@ -33,3 +33,16 @@ reject 'schedulable DPX/NPS2 partitions require gpu.profile=mi300x' --set gpu.pa
 render --set gpu.partition=DPX >"$WORK/partitions.yaml"
 grep -Fq -- '--partition=DPX' "$WORK/partitions.yaml"
 echo 'PASS: MI300X DPX startup configuration renders correctly'
+
+render --set sessions=null >"$WORK/legacy.yaml"
+if grep -Fq -- '--session-pod-namespace' "$WORK/default.yaml" "$WORK/legacy.yaml"; then
+    echo "FAIL: unexpected pod tracking without opt-in" >&2
+    exit 1
+fi
+render --set sessions.podNamespace=training >"$WORK/sessions.yaml"
+grep -Fq -- '--session-pod-namespace=training' "$WORK/sessions.yaml"
+grep -Fq 'namespace: "training"' "$WORK/sessions.yaml"
+grep -Fq 'serviceAccountName: amd-gpu-mock-sessions' "$WORK/sessions.yaml"
+grep -Fq 'verbs: ["get"]' "$WORK/sessions.yaml"
+reject 'sessions.podNamespace must be a valid namespace name' --set-string sessions.podNamespace=Bad_Name
+echo 'PASS: optional workload session pod tracking'

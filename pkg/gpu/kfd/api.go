@@ -14,29 +14,40 @@ type APIServer struct {
 	state    *FleetState
 	renderer *Renderer
 	mux      *http.ServeMux
+	pods     *PodTracker
+	fixed    bool
 }
 
 func NewAPIServer(state *FleetState, renderer *Renderer) *APIServer {
 	s := &APIServer{state: state, renderer: renderer, mux: http.NewServeMux()}
+	if renderer != nil {
+		state.publish = renderer.publishGPU
+		s.fixed = renderer.profile.DeviceDefault.Partition.Mode == "DPX"
+	}
+	for _, pattern := range []string{
+		"GET /api/gpus/{gpu}/faults", "PUT /api/gpus/{gpu}/faults/{kind}", "DELETE /api/gpus/{gpu}/faults/{kind}",
+		"GET /api/gpus/{gpu}/sessions", "POST /api/gpus/{gpu}/sessions", "DELETE /api/gpus/{gpu}/sessions/{name}",
+	} {
+		s.mux.HandleFunc(pattern, s.control)
+	}
 	s.mux.HandleFunc("/api/gpus", s.handleGPUs)
-	s.mux.HandleFunc("/api/gpus/", s.handleGPU)
+	for _, method := range []string{"GET", "PUT", "PATCH"} {
+		s.mux.HandleFunc(method+" /api/gpus/{gpu}", s.handleGPU)
+	}
 	s.mux.HandleFunc("/api/system", s.handleSystem)
-	s.mux.HandleFunc("/api/actions/crash", s.handleCrash)
-	s.mux.HandleFunc("/api/actions/recover", s.handleRecover)
-	s.mux.HandleFunc("/api/actions/busy", s.handleBusy)
-	s.mux.HandleFunc("/api/actions/idle", s.handleIdle)
-	s.mux.HandleFunc("/api/actions/overheat", s.handleOverheat)
-	s.mux.HandleFunc("/api/actions/ecc-error", s.handleECCError)
+	for _, action := range []string{"crash", "recover", "busy", "idle", "overheat", "ecc-error"} {
+		s.mux.HandleFunc("POST /api/actions/"+action, s.handleAction)
+	}
 	s.mux.HandleFunc("/api/profiles", s.handleProfiles)
-	s.mux.HandleFunc("/api/profiles/switch", s.handleSwitchProfile)
-	s.mux.HandleFunc("/api/profiles/switch-tray", s.handleSwitchTray)
+	s.mux.HandleFunc("POST /api/profiles/switch", s.handleSwitchProfile)
+	s.mux.HandleFunc("POST /api/profiles/switch-tray", s.handleSwitchTray)
 	s.mux.HandleFunc("/api/trays", s.handleTrays)
 	s.mux.HandleFunc("/api/trays/layout", s.handleTrayLayout)
 	s.mux.HandleFunc("/api/partitions", s.handlePartitions)
-	s.mux.HandleFunc("/api/partitions/set", s.handleSetPartition)
+	s.mux.HandleFunc("POST /api/partitions/set", s.handleSetPartition)
 	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
-	s.mux.HandleFunc("/", s.handleDashboard)
+	s.mux.HandleFunc("GET /{$}", s.handleDashboard)
 	return s
 }
 
@@ -50,8 +61,10 @@ func (s *APIServer) Start(addr string) error {
 }
 
 func (s *APIServer) handleGPUs(w http.ResponseWriter, r *http.Request) {
-	gpus, sys := s.state.GetAll()
-	trays := s.state.GetTrayInfo()
+	s.state.mu.RLock()
+	gpus, sys := s.state.allLocked()
+	trays := s.state.traysLocked()
+	s.state.mu.RUnlock()
 	writeJSON(w, map[string]any{"gpus": gpus, "system": sys, "trays": trays})
 }
 
@@ -63,23 +76,9 @@ func (s *APIServer) handleGPU(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodPatch || r.Method == http.MethodPut {
-		defer r.Body.Close()
-		var patch json.RawMessage
-		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		gpu, ok := s.state.UpdateGPU(idx, patch)
-		if !ok {
-			http.Error(w, "gpu not found", http.StatusNotFound)
-			return
-		}
-		s.syncSysfs(&gpu)
-		log.Printf("GPU %d updated via API", idx)
-		writeJSON(w, gpu)
+		s.patchGPU(w, r, idx)
 		return
 	}
-
 	gpu, ok := s.state.GetGPU(idx)
 	if !ok {
 		http.Error(w, "gpu not found", http.StatusNotFound)
@@ -93,195 +92,166 @@ func (s *APIServer) handleSystem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, sys)
 }
 
-// syncSysfs writes the current GPU state to the staged sysfs tree so
-// that the device plugin and other filesystem consumers see the change.
-func (s *APIServer) syncSysfs(gpu *GPUState) {
-	if s.renderer == nil {
+// Legacy buttons toggle just their own effect. Recover clears faults and
+// manual load, but a named session is owned by its caller until release.
+func (s *APIServer) handleAction(w http.ResponseWriter, r *http.Request) {
+	i := parseQueryIndex(r)
+	if i < 0 {
+		http.Error(w, "?gpu=N required", 400)
 		return
 	}
-	if err := s.renderer.UpdateGPUSysfs(gpu); err != nil {
-		log.Printf("warning: sysfs sync for GPU %d failed: %v", gpu.Index, err)
+	q := r.URL.Query()
+	number := func(key string, fallback int) int {
+		if !q.Has(key) {
+			return fallback
+		}
+		v, err := strconv.Atoi(q.Get(key))
+		if err != nil {
+			return -1
+		}
+		return v
 	}
-}
-
-// recoverGPU resets a GPU to healthy idle state using its profile defaults.
-func (s *APIServer) recoverGPU(idx int) (GPUState, bool) {
-	gpu, ok := s.state.GetGPU(idx)
-	if !ok {
-		return gpu, false
-	}
-	p, exists := s.state.Profiles[gpu.ProfileSlug]
-	var temp, power, gfxClk, memClk, memUsed int
-	if exists {
-		d := p.DeviceDefault
-		temp = int(d.Thermal.EdgeTempC)
-		power = int(d.Power.CurrentSocketPowerW)
-		gfxClk = int(d.Clocks.CurrentGFXClkMHz)
-		memClk = int(d.Clocks.CurrentMemClkMHz)
-		memUsed = int(d.Memory.VRAMUsedBytes / (1024 * 1024))
-	} else {
-		temp = 49
-		power = 183
-		gfxClk = 500
-		memClk = 1300
-		memUsed = 300
-	}
-	patch := json.RawMessage(fmt.Sprintf(
-		`{"status":"healthy","utilization_pct":0,"temperature_c":%d,"power_w":%d,"clock_gfx_mhz":%d,"clock_mem_mhz":%d,"memory_used_mb":%d,"ecc_errors":0}`,
-		temp, power, gfxClk, memClk, memUsed))
-	return s.state.UpdateGPU(idx, patch)
-}
-
-func (s *APIServer) handleCrash(w http.ResponseWriter, r *http.Request) {
-	idx := parseQueryIndex(r)
-	if idx < 0 {
-		http.Error(w, "?gpu=N required", http.StatusBadRequest)
+	duration := number("durationSeconds", 0)
+	if duration < 0 || duration > maxDuration {
+		http.Error(w, "durationSeconds must be 0–604800", 400)
 		return
 	}
-	gpu, ok := s.state.GetGPU(idx)
-	if !ok {
-		http.Error(w, "gpu not found", http.StatusNotFound)
-		return
-	}
-	if gpu.Status == "crashed" {
-		gpu, _ = s.recoverGPU(idx)
-		log.Printf("GPU %d RECOVERED (toggle off crash) via API", idx)
-	} else {
-		patch := json.RawMessage(`{"status":"crashed","utilization_pct":0,"power_w":0,"clock_gfx_mhz":0,"clock_mem_mhz":0,"temperature_c":0}`)
-		gpu, _ = s.state.UpdateGPU(idx, patch)
-		log.Printf("GPU %d CRASHED via API", idx)
-	}
-	s.syncSysfs(&gpu)
-	writeJSON(w, gpu)
-}
-
-func (s *APIServer) handleRecover(w http.ResponseWriter, r *http.Request) {
-	idx := parseQueryIndex(r)
-	if idx < 0 {
-		http.Error(w, "?gpu=N required", http.StatusBadRequest)
-		return
-	}
-	gpu, ok := s.recoverGPU(idx)
-	if !ok {
-		http.Error(w, "gpu not found", http.StatusNotFound)
-		return
-	}
-	log.Printf("GPU %d RECOVERED via API", idx)
-	s.syncSysfs(&gpu)
-	writeJSON(w, gpu)
-}
-
-func (s *APIServer) handleBusy(w http.ResponseWriter, r *http.Request) {
-	idx := parseQueryIndex(r)
-	if idx < 0 {
-		http.Error(w, "?gpu=N required", http.StatusBadRequest)
-		return
-	}
-	gpu, ok := s.state.GetGPU(idx)
-	if !ok {
-		http.Error(w, "gpu not found", http.StatusNotFound)
-		return
-	}
-	if gpu.UtilizationPct > 50 {
-		gpu, _ = s.recoverGPU(idx)
-		log.Printf("GPU %d set IDLE (toggle off busy) via API", idx)
-	} else {
-		utilPct := 85
-		if v := r.URL.Query().Get("util"); v != "" {
-			if u, err := strconv.Atoi(v); err == nil && u >= 0 && u <= 100 {
-				utilPct = u
+	name := strings.TrimPrefix(r.URL.Path, "/api/actions/")
+	g, problem := s.state.apply(i, func(f *FleetState, g *GPUState) *controlError {
+		life := deadline(f.now(), duration)
+		faults := &g.Faults
+		switch name {
+		case "crash":
+			if faults.Crash != nil {
+				faults.Crash = nil
+			} else {
+				faults.Crash = &life
+			}
+		case "overheat":
+			temp := number("temp", 105)
+			if temp < 0 || temp > 200 {
+				return invalid("invalid temp")
+			}
+			if faults.Heat != nil {
+				faults.Heat = nil
+			} else {
+				faults.Heat = &Reading{life, temp}
+			}
+		case "ecc-error":
+			n := number("count", 1)
+			if n <= 0 || n > 1<<30 {
+				return invalid("invalid count")
+			}
+			if faults.ECC != nil {
+				faults.ECC = nil
+			} else {
+				faults.ECC = &Reading{life, n}
+			}
+		case "busy", "idle", "recover":
+			if duration != 0 {
+				return invalid("use a session for timed load")
+			}
+			if name == "busy" && !g.Busy {
+				if len(g.Sessions) > 0 || faults.Crash != nil {
+					return conflict("manual load requires a working GPU with no sessions")
+				}
+				util, mem := number("util", 85), number("mem", 70)
+				if util < 0 || util > 100 || mem < 0 || mem > 100 {
+					return invalid("util and mem must be 0–100")
+				}
+				g.Busy = true
+				g.MemoryUsedMB = g.MemoryTotalMB * mem / 100
+				g.UtilizationPct, g.PowerW, g.ClockGFXMHz = util, g.PowerCapW*util/100, g.maxClock
+			} else {
+				if name == "recover" {
+					f.clearFaults(i)
+					g.ECCErrors = 0
+				}
+				g.UtilizationPct, g.MemoryUsedMB, g.Busy = 0, g.baseMemory, false
+				if p := f.Profiles[g.ProfileSlug]; p != nil {
+					d := p.DeviceDefault
+					g.PowerW = min(int(d.Power.CurrentSocketPowerW), g.PowerCapW)
+					g.TemperatureC = int(d.Thermal.EdgeTempC)
+					g.ClockGFXMHz, g.ClockMemMHz = int(d.Clocks.CurrentGFXClkMHz), int(d.Clocks.CurrentMemClkMHz)
+				}
 			}
 		}
-		memPct := 70
-		if v := r.URL.Query().Get("mem"); v != "" {
-			if m, err := strconv.Atoi(v); err == nil && m >= 0 && m <= 100 {
-				memPct = m
-			}
-		}
-		memUsed := gpu.MemoryTotalMB * memPct / 100
-		patch := json.RawMessage(fmt.Sprintf(
-			`{"status":"healthy","utilization_pct":%d,"memory_used_mb":%d,"power_w":%d,"clock_gfx_mhz":2100}`,
-			utilPct, memUsed, gpu.PowerCapW*utilPct/100))
-		gpu, _ = s.state.UpdateGPU(idx, patch)
-		log.Printf("GPU %d set BUSY (%d%% util) via API", idx, utilPct)
+		return nil
+	})
+	if problem != nil {
+		http.Error(w, problem.message, problem.code)
+		return
 	}
-	s.syncSysfs(&gpu)
-	writeJSON(w, gpu)
+	writeJSON(w, g)
 }
 
-func (s *APIServer) handleIdle(w http.ResponseWriter, r *http.Request) {
-	idx := parseQueryIndex(r)
-	if idx < 0 {
-		http.Error(w, "?gpu=N required", http.StatusBadRequest)
+// Only telemetry is writable via the older generic patch route. A patch
+// cannot replace identity, fault timers or session reservations.
+func (s *APIServer) patchGPU(w http.ResponseWriter, r *http.Request, i int) {
+	var patch map[string]*int
+	if !decodeBody(w, r, &patch) {
 		return
 	}
-	gpu, ok := s.recoverGPU(idx)
-	if !ok {
-		http.Error(w, "gpu not found", http.StatusNotFound)
+	g, problem := s.state.apply(i, telemetryPatch(patch))
+	if problem != nil {
+		http.Error(w, problem.message, problem.code)
 		return
 	}
-	log.Printf("GPU %d set IDLE via API", idx)
-	s.syncSysfs(&gpu)
-	writeJSON(w, gpu)
+	writeJSON(w, g)
 }
 
-func (s *APIServer) handleOverheat(w http.ResponseWriter, r *http.Request) {
-	idx := parseQueryIndex(r)
-	if idx < 0 {
-		http.Error(w, "?gpu=N required", http.StatusBadRequest)
-		return
+// UpdateGPU retains the existing Go API for numeric telemetry updates.
+func (f *FleetState) UpdateGPU(index int, raw json.RawMessage) (GPUState, bool) {
+	var patch map[string]*int
+	if err := json.Unmarshal(raw, &patch); err != nil {
+		return GPUState{}, false
 	}
-	gpu, ok := s.state.GetGPU(idx)
-	if !ok {
-		http.Error(w, "gpu not found", http.StatusNotFound)
-		return
-	}
-	if gpu.Status == "overheating" {
-		gpu, _ = s.recoverGPU(idx)
-		log.Printf("GPU %d COOLED (toggle off overheat) via API", idx)
-	} else {
-		temp := 105
-		if v := r.URL.Query().Get("temp"); v != "" {
-			if t, err := strconv.Atoi(v); err == nil {
-				temp = t
-			}
-		}
-		patch := json.RawMessage(fmt.Sprintf(`{"status":"overheating","temperature_c":%d}`, temp))
-		gpu, _ = s.state.UpdateGPU(idx, patch)
-		log.Printf("GPU %d OVERHEATING (%d°C) via API", idx, temp)
-	}
-	s.syncSysfs(&gpu)
-	writeJSON(w, gpu)
+	g, problem := f.apply(index, telemetryPatch(patch))
+	return g, problem == nil
 }
 
-func (s *APIServer) handleECCError(w http.ResponseWriter, r *http.Request) {
-	idx := parseQueryIndex(r)
-	if idx < 0 {
-		http.Error(w, "?gpu=N required", http.StatusBadRequest)
-		return
-	}
-	gpu, ok := s.state.GetGPU(idx)
-	if !ok {
-		http.Error(w, "gpu not found", http.StatusNotFound)
-		return
-	}
-	if gpu.Status == "ecc_error" {
-		gpu, _ = s.recoverGPU(idx)
-		log.Printf("GPU %d ECC CLEARED (toggle off) via API", idx)
-	} else {
-		count := 1
-		if v := r.URL.Query().Get("count"); v != "" {
-			if c, err := strconv.Atoi(v); err == nil && c > 0 {
-				count = c
+func telemetryPatch(patch map[string]*int) change {
+	return func(_ *FleetState, g *GPUState) *controlError {
+		next := *g
+		if len(patch) == 0 {
+			return invalid("expected telemetry fields")
+		}
+		for key, value := range patch {
+			if value == nil {
+				return invalid("null value for " + key)
+			}
+			v := *value
+			if v < 0 || v > 1<<30 {
+				return invalid("invalid value for " + key)
+			}
+			switch key {
+			case "temperature_c":
+				next.TemperatureC = v
+			case "power_w":
+				next.PowerW = v
+			case "power_cap_w":
+				next.PowerCapW = v
+			case "utilization_pct":
+				next.UtilizationPct = v
+			case "memory_used_mb":
+				next.MemoryUsedMB = v
+			case "clock_gfx_mhz":
+				next.ClockGFXMHz = v
+			case "clock_mem_mhz":
+				next.ClockMemMHz = v
+			case "ecc_errors":
+				next.ECCErrors = v
+			default:
+				return invalid("unknown or read-only field " + key)
 			}
 		}
-		newCount := gpu.ECCErrors + count
-		patch := json.RawMessage(fmt.Sprintf(`{"status":"ecc_error","ecc_errors":%d}`, newCount))
-		gpu, _ = s.state.UpdateGPU(idx, patch)
-		log.Printf("GPU %d ECC ERROR (+%d, total %d) via API", idx, count, newCount)
+		_, mem := g.reserved()
+		if next.UtilizationPct > 100 || next.MemoryUsedMB > next.MemoryTotalMB-mem || next.TemperatureC > 200 {
+			return invalid("telemetry outside GPU limits")
+		}
+		*g = next
+		return nil
 	}
-	s.syncSysfs(&gpu)
-	writeJSON(w, gpu)
 }
 
 func (s *APIServer) handleProfiles(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +259,7 @@ func (s *APIServer) handleProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handleSwitchProfile(w http.ResponseWriter, r *http.Request) {
-	if s.renderer != nil && s.renderer.profile.DeviceDefault.Partition.Mode == "DPX" {
+	if s.fixed {
 		http.Error(w, "fixed DPX/NPS2 topology: drain claims and restart with a new startup configuration", http.StatusConflict)
 		return
 	}
@@ -299,8 +269,10 @@ func (s *APIServer) handleSwitchProfile(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "?profile=<slug> required", http.StatusBadRequest)
 		return
 	}
-	gpus, ok := s.state.SwitchProfile(slug)
+	s.state.mu.Lock()
+	gpus, ok := s.state.switchProfileLocked(slug)
 	if !ok {
+		s.state.mu.Unlock()
 		http.Error(w, "profile not found: "+slug, http.StatusNotFound)
 		return
 	}
@@ -313,12 +285,13 @@ func (s *APIServer) handleSwitchProfile(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+	s.state.mu.Unlock()
 	log.Printf("Fleet switched to profile: %s", slug)
 	writeJSON(w, gpus)
 }
 
 func (s *APIServer) handleSwitchTray(w http.ResponseWriter, r *http.Request) {
-	if s.renderer != nil && s.renderer.profile.DeviceDefault.Partition.Mode == "DPX" {
+	if s.fixed {
 		http.Error(w, "fixed DPX/NPS2 topology: drain claims and restart with a new startup configuration", http.StatusConflict)
 		return
 	}
@@ -384,7 +357,7 @@ func (s *APIServer) handlePartitions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *APIServer) handleSetPartition(w http.ResponseWriter, r *http.Request) {
-	if s.renderer != nil && s.renderer.profile.DeviceDefault.Partition.Mode == "DPX" {
+	if s.fixed {
 		http.Error(w, "fixed DPX/NPS2 topology: drain claims and restart with a new startup configuration", http.StatusConflict)
 		return
 	}
@@ -406,14 +379,27 @@ func (s *APIServer) handleSetPartition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.state.SetPartitionMode(mode, partCount)
+	f := s.state
+	f.mu.Lock()
+	if len(f.GPUs) > 0 && (f.GPUs[0].Virtual || mode != "SPX") {
+		for _, g := range f.GPUs {
+			if !g.Virtual && (len(g.Sessions) > 0 || g.snapshot().Status != "healthy" || g.Busy || g.dirty) {
+				f.mu.Unlock()
+				http.Error(w, "clear physical faults, manual load and sessions before changing dashboard partitions", 409)
+				return
+			}
+		}
+		f.setPartitionLocked(mode, partCount)
+	}
+	n := len(f.GPUs)
+	sys := f.Sys
+	f.mu.Unlock()
 	log.Printf("Compute partition set to %s (%d partitions per GPU)", mode, partCount)
 
-	gpus, sys := s.state.GetAll()
 	writeJSON(w, map[string]any{
 		"mode":       mode,
 		"partitions": partCount,
-		"total_gpus": len(gpus),
+		"total_gpus": n,
 		"system":     sys,
 	})
 }
@@ -422,6 +408,16 @@ func (s *APIServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	gpus, _ := s.state.GetAll()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	for _, g := range gpus {
+		writeControlMetrics(w, g)
+		for _, peer := range gpus {
+			if g.hasLink(peer) {
+				up := 1
+				if _, failed := g.Faults.Links[peer.Index]; failed {
+					up = 0
+				}
+				fmt.Fprintf(w, "gpu_xgmi_link_up{gpu_id=\"%d\",peer_gpu=\"%d\"} %d\n", g.Index, peer.Index, up)
+			}
+		}
 		idx := fmt.Sprintf("%d", g.Index)
 		bdf := g.PCIBDF
 		model := g.Name
