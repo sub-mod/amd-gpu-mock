@@ -1,6 +1,7 @@
 package kfd
 
 import (
+	"log"
 	"math"
 	"math/rand"
 	"sync"
@@ -41,9 +42,8 @@ func (d *DynamicSimulator) Start(intervalMs int) {
 	}
 	d.running = true
 	d.stop = make(chan struct{})
+	go d.loop(time.Duration(intervalMs)*time.Millisecond, d.stop)
 	d.mu.Unlock()
-
-	go d.loop(time.Duration(intervalMs) * time.Millisecond)
 }
 
 func (d *DynamicSimulator) Stop() {
@@ -55,13 +55,13 @@ func (d *DynamicSimulator) Stop() {
 	}
 }
 
-func (d *DynamicSimulator) loop(interval time.Duration) {
+func (d *DynamicSimulator) loop(interval time.Duration, stop <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-d.stop:
+		case <-stop:
 			return
 		case <-ticker.C:
 			d.tick()
@@ -73,19 +73,27 @@ func (d *DynamicSimulator) tick() {
 	d.state.mu.Lock()
 	defer d.state.mu.Unlock()
 	defer func() {
+		if err := d.state.flushLocked(); err != nil {
+			log.Printf("control sync failed: %v", err)
+		}
 		if d.onTick != nil {
 			for i := range d.state.GPUs {
-				d.onTick(&d.state.GPUs[i])
+				if !d.state.GPUs[i].Virtual {
+					v := d.state.GPUs[i].snapshot()
+					d.onTick(&v)
+				}
 			}
 		}
 	}()
 
+	now := d.state.now()
 	elapsed := time.Since(d.epoch).Seconds()
 
 	for i := range d.state.GPUs {
 		gpu := &d.state.GPUs[i]
 
-		if gpu.Status == "crashed" {
+		gpu.expire(now)
+		if gpu.Faults.Crash != nil {
 			continue
 		}
 
@@ -97,14 +105,10 @@ func (d *DynamicSimulator) tick() {
 		rampPeriod := 120.0
 		temp := baseTemp + rampC*math.Sin(2*math.Pi*elapsed/rampPeriod+phase)
 		temp += float64(d.rng.Intn(5)) - 2
-		if gpu.Status == "overheating" {
-			temp = float64(gpu.TemperatureC)
-		} else {
-			gpu.TemperatureC = clampInt(int(temp), 30, 95)
-		}
+		gpu.TemperatureC = clampInt(int(temp), 30, 95)
 
 		// Utilization: steady pattern with per-GPU phase offset
-		if gpu.UtilizationPct == 0 && gpu.Status == "healthy" {
+		if gpu.UtilizationPct == 0 {
 			// Idle GPU gets slight background noise
 			gpu.UtilizationPct = d.rng.Intn(8)
 		} else if gpu.UtilizationPct > 50 {
@@ -113,7 +117,7 @@ func (d *DynamicSimulator) tick() {
 		}
 
 		// Power: proportional to utilization with noise
-		if gpu.Status != "crashed" && gpu.PowerCapW > 0 {
+		if gpu.PowerCapW > 0 {
 			basePower := float64(gpu.PowerCapW) * (0.15 + 0.85*float64(gpu.UtilizationPct)/100.0)
 			basePower += float64(d.rng.Intn(20)) - 10
 			gpu.PowerW = clampInt(int(basePower), 50, gpu.PowerCapW)

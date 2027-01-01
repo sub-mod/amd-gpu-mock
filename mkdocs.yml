@@ -72,6 +72,7 @@ nav:
       - Tasks:
           - Allocation and release: demo/allocation/README.md
           - Failure injection: demo/faults/README.md
+          - GPU faults and workload sessions: docs/guides/faults-and-sessions.md
           - Prometheus and Grafana: demo/telemetry/README.md
           - Virtual partition controls: demo/partitioning/README.md
           - Switching GPU profiles: demo/profiles/README.md

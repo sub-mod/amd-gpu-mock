@@ -23,6 +23,11 @@ tolerations:
 
 mockRootDir: /var/lib/amd-gpu-mock
 
+# Optional read-only verification and cleanup of pod-associated GPU sessions.
+# Set to one existing workload namespace to enable it.
+sessions:
+  podNamespace: ""
+
 api:
   port: 8080
 

@@ -1,38 +1,46 @@
 package kfd
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 // GPUState holds the mutable runtime state for a single GPU.
 type GPUState struct {
-	PartitionIndex  int    `json:"partition_index"`
-	MemoryPartition string `json:"memory_partition"`
-	Index           int    `json:"index"`
-	UUID            string `json:"uuid"`
-	Name            string `json:"name"`
-	PCIBDF          string `json:"pci_bdf"`
-	NUMANode        int    `json:"numa_node"`
-	Architecture    string `json:"architecture"`
-	Status          string `json:"status"`
-	TemperatureC    int    `json:"temperature_c"`
-	PowerW          int    `json:"power_w"`
-	PowerCapW       int    `json:"power_cap_w"`
-	UtilizationPct  int    `json:"utilization_pct"`
-	MemoryUsedMB    int    `json:"memory_used_mb"`
-	MemoryTotalMB   int    `json:"memory_total_mb"`
-	ECCErrors       int    `json:"ecc_errors"`
-	ClockGFXMHz     int    `json:"clock_gfx_mhz"`
-	ClockMemMHz     int    `json:"clock_mem_mhz"`
-	Partition       string `json:"partition"`
-	ProfileSlug     string `json:"profile_slug"`
+	Faults             Faults             `json:"faults"`
+	Sessions           map[string]Session `json:"sessions,omitempty"`
+	Virtual            bool               `json:"virtual,omitempty"`
+	XGMI               bool               `json:"xgmi"`
+	Busy               bool               `json:"busy"`
+	minClock, maxClock int
+	baseMemory         int
+	dirty, unbound     bool
+	PartitionIndex     int    `json:"partition_index"`
+	MemoryPartition    string `json:"memory_partition"`
+	Index              int    `json:"index"`
+	UUID               string `json:"uuid"`
+	Name               string `json:"name"`
+	PCIBDF             string `json:"pci_bdf"`
+	NUMANode           int    `json:"numa_node"`
+	Architecture       string `json:"architecture"`
+	Status             string `json:"status"`
+	TemperatureC       int    `json:"temperature_c"`
+	PowerW             int    `json:"power_w"`
+	PowerCapW          int    `json:"power_cap_w"`
+	UtilizationPct     int    `json:"utilization_pct"`
+	MemoryUsedMB       int    `json:"memory_used_mb"`
+	MemoryTotalMB      int    `json:"memory_total_mb"`
+	ECCErrors          int    `json:"ecc_errors"`
+	ClockGFXMHz        int    `json:"clock_gfx_mhz"`
+	ClockMemMHz        int    `json:"clock_mem_mhz"`
+	Partition          string `json:"partition"`
+	ProfileSlug        string `json:"profile_slug"`
 }
 
 // ProfileInfo is the summary for the profile selector.
@@ -47,6 +55,8 @@ type ProfileInfo struct {
 
 // FleetState holds the state of all GPUs on this node.
 type FleetState struct {
+	publish        func(*GPUState, bool) error
+	now            func() time.Time
 	mu             sync.RWMutex
 	GPUs           []GPUState
 	Sys            SystemState
@@ -55,6 +65,7 @@ type FleetState struct {
 }
 
 type SystemState struct {
+	PodNamespace  string `json:"pod_namespace,omitempty"`
 	AMDGPUVersion string `json:"amdgpu_version"`
 	ROCmVersion   string `json:"rocm_version"`
 	AMDSMIVersion string `json:"amdsmi_version"`
@@ -69,6 +80,7 @@ func NewFleetState(profile *Profile, initialSlug string) *FleetState {
 	gpus := gpusFromProfile(profile, initialSlug)
 
 	fs := &FleetState{
+		now:  time.Now,
 		GPUs: gpus,
 		Sys: SystemState{
 			AMDGPUVersion: profile.System.AMDGPUVersion,
@@ -126,11 +138,14 @@ func (f *FleetState) SwitchProfile(slug string) ([]GPUState, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	return f.switchProfileLocked(slug)
+}
+
+func (f *FleetState) switchProfileLocked(slug string) ([]GPUState, bool) {
 	p, ok := f.Profiles[slug]
 	if !ok {
 		return nil, false
 	}
-
 	f.GPUs = gpusFromProfile(p, slug)
 	f.Sys.ProfileName = p.DeviceDefault.Name
 	f.Sys.AMDGPUVersion = p.System.AMDGPUVersion
@@ -190,12 +205,18 @@ func (f *FleetState) SwitchTrayProfile(index int, slug string) ([]GPUState, bool
 	d := p.DeviceDefault
 	for i := trayStart; i < trayEnd; i++ {
 		gpu := &f.GPUs[i]
+		f.clearFaults(i)
+		gpu.Sessions = nil
+		gpu.Busy = false
+		gpu.XGMI = p.XGMI.LinkType == 11 && p.XGMI.LinksPerGPU > 0
+		gpu.minClock, gpu.maxClock = int(d.Clocks.MinGFXClkMHz), int(d.Clocks.MaxGFXClkMHz)
 		gpu.Name = d.Name
 		gpu.Architecture = d.Architecture
 		gpu.PowerCapW = int(d.Power.MaxPowerCapW)
 		gpu.PowerW = int(d.Power.CurrentSocketPowerW)
 		gpu.MemoryTotalMB = int(d.Memory.VRAMSizeBytes / (1024 * 1024))
 		gpu.MemoryUsedMB = int(d.Memory.VRAMUsedBytes / (1024 * 1024))
+		gpu.baseMemory = gpu.MemoryUsedMB
 		gpu.TemperatureC = int(d.Thermal.EdgeTempC)
 		gpu.ClockGFXMHz = int(d.Clocks.CurrentGFXClkMHz)
 		gpu.ClockMemMHz = int(d.Clocks.CurrentMemClkMHz)
@@ -215,7 +236,10 @@ func (f *FleetState) SwitchTrayProfile(index int, slug string) ([]GPUState, bool
 func (f *FleetState) GetTrayInfo() []TrayInfo {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.traysLocked()
+}
 
+func (f *FleetState) traysLocked() []TrayInfo {
 	ts := ServerTraySize(len(f.GPUs))
 	numTrays := (len(f.GPUs) + ts - 1) / ts
 	trays := make([]TrayInfo, numTrays)
@@ -253,7 +277,10 @@ type TrayInfo struct {
 func (f *FleetState) SetPartitionMode(mode string, partitionsPerGPU int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.setPartitionLocked(mode, partitionsPerGPU)
+}
 
+func (f *FleetState) setPartitionLocked(mode string, partitionsPerGPU int) {
 	// Always derive partitions from physical profile data. Deriving a second
 	// mode from existing virtual GPUs compounds memory division and duplicates IDs.
 	if len(f.GPUs) == 0 {
@@ -276,11 +303,13 @@ func (f *FleetState) SetPartitionMode(mode string, partitionsPerGPU int) {
 	for i := range newGPUs {
 		base := physical[i/partitionsPerGPU]
 		newGPUs[i] = base
+		newGPUs[i].Virtual = true
 		newGPUs[i].Index = i
 		newGPUs[i].Partition = mode
 		newGPUs[i].UUID = fmt.Sprintf("%s-part%d", base.UUID, i%partitionsPerGPU)
 		newGPUs[i].MemoryTotalMB = base.MemoryTotalMB / partitionsPerGPU
 		newGPUs[i].MemoryUsedMB = base.MemoryUsedMB / partitionsPerGPU
+		newGPUs[i].baseMemory = newGPUs[i].MemoryUsedMB
 		newGPUs[i].PowerCapW = base.PowerCapW / partitionsPerGPU
 		newGPUs[i].PowerW = base.PowerW / partitionsPerGPU
 	}
@@ -290,8 +319,14 @@ func (f *FleetState) SetPartitionMode(mode string, partitionsPerGPU int) {
 func (f *FleetState) GetAll() ([]GPUState, SystemState) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.allLocked()
+}
+
+func (f *FleetState) allLocked() ([]GPUState, SystemState) {
 	cpy := make([]GPUState, len(f.GPUs))
-	copy(cpy, f.GPUs)
+	for i := range f.GPUs {
+		cpy[i] = f.GPUs[i].snapshot()
+	}
 	return cpy, f.Sys
 }
 
@@ -301,17 +336,7 @@ func (f *FleetState) GetGPU(index int) (GPUState, bool) {
 	if index < 0 || index >= len(f.GPUs) {
 		return GPUState{}, false
 	}
-	return f.GPUs[index], true
-}
-
-func (f *FleetState) UpdateGPU(index int, patch json.RawMessage) (GPUState, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if index < 0 || index >= len(f.GPUs) {
-		return GPUState{}, false
-	}
-	json.Unmarshal(patch, &f.GPUs[index])
-	return f.GPUs[index], true
+	return f.GPUs[index].snapshot(), true
 }
 
 func gpusFromProfile(profile *Profile, slug string) []GPUState {
@@ -320,6 +345,10 @@ func gpusFromProfile(profile *Profile, slug string) []GPUState {
 
 	for i, dev := range profile.Devices {
 		gpus[i] = GPUState{
+			XGMI:            profile.XGMI.LinkType == 11 && profile.XGMI.LinksPerGPU > 0,
+			minClock:        int(d.Clocks.MinGFXClkMHz),
+			maxClock:        int(d.Clocks.MaxGFXClkMHz),
+			baseMemory:      int(d.Memory.VRAMUsedBytes >> 20),
 			Index:           dev.Index,
 			PartitionIndex:  dev.PartitionIndex,
 			MemoryPartition: d.Partition.NPSMode,

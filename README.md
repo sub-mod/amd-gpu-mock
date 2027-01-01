@@ -63,6 +63,12 @@ utilization, memory), fault injection controls (Crash, Overheat, ECC Error),
 and fleet profile switching. GPUs are grouped by server tray matching
 real OAM baseboard layouts.
 
+In a build from this branch, open **Faults & sessions** on any GPU to
+combine timed faults, interrupt one xGMI link, and share simulated compute
+and VRAM between workloads. See [GPU faults and workload sessions](docs/guides/faults-and-sessions.md)
+for local installation, API examples and optional pod lifecycle tracking.
+The published quick-start image predates these controls.
+
 ## Grafana telemetry
 
 The quick start starts the real AMD exporter, Prometheus, and Grafana automatically.
